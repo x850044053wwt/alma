@@ -1964,3 +1964,11 @@
 "Used up" = "已用完";
 "The agent already has this message, so it can't be changed any more." = "智能体已经收到这条消息，改不了了。";
 "The agent is waiting for your answer. Answer it first." = "智能体在等你回答，先回答它。";
+
+/* 看板的今日待办 */
+"Add a to-do" = "添加待办";
+"No to-dos for today" = "今天没有待办";
+"+%lld more" = "还有 %lld 项";
+"Mark as done" = "标为完成";
+"Personal to-do for today" = "今天的个人待办";
+"Run with agent" = "交给 Agent 运行";

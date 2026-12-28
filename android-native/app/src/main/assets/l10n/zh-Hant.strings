@@ -1964,3 +1964,11 @@
 "Used up" = "已用完";
 "The agent already has this message, so it can't be changed any more." = "代理程式已經收到這則訊息，無法再修改。";
 "The agent is waiting for your answer. Answer it first." = "代理程式在等你回答，請先回答它。";
+
+/* 看板的今日待办 */
+"Add a to-do" = "新增待辦";
+"No to-dos for today" = "今天沒有待辦";
+"+%lld more" = "還有 %lld 項";
+"Mark as done" = "標為完成";
+"Personal to-do for today" = "今天的個人待辦";
+"Run with agent" = "交給 Agent 執行";
