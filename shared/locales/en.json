@@ -7869,6 +7869,7 @@
             "collabTitle": "Agent collaboration",
             "collabView": "Collaboration matrix",
             "priorityView": "Priority matrix",
+            "filters": "Filters",
             "todayView": "Today",
             "todayEmpty": "No personal tasks for today",
             "more": "+{{count}} more",

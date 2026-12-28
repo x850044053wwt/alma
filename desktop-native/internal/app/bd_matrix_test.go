@@ -79,7 +79,8 @@ func TestBdCollabQuadrants(t *testing.T) {
 		{ID: "review", Column: "review"},
 		{ID: "done", Column: "done"},
 	}
-	groups := st.collabQuadrants("2026-12-28", "")
+	st.view = bdViewCollab
+	groups := st.quadrants("2026-12-28", "")
 	if len(groups[0].cards) != 1 || groups[0].cards[0].ID != "todo" {
 		t.Fatalf("待安排分组错误 %#v", groups[0].cards)
 	}
@@ -122,15 +123,18 @@ func TestBdRunCardUsesExplicitRun(t *testing.T) {
 	st.boards = []bdBoard{{ID: "b", SupportsPlanning: true}}
 	st.boardID, st.cardsFor = "b", "b"
 	st.cards = []bdCard{{ID: "c", BoardID: "b", Manual: true, Column: "todo"}}
+	card := st.cards[0]
 	var method, requestPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, requestPath = r.Method, r.URL.Path
+		if r.Method != http.MethodGet {
+			method, requestPath = r.Method, r.URL.Path
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"card": st.cards[0]})
+		_ = json.NewEncoder(w).Encode(map[string]any{"card": card})
 	}))
 	t.Cleanup(srv.Close)
 	st.be = &herdr.Backend{Base: srv.URL, HTTP: srv.Client()}
-	posted := make(chan func(), 1)
+	posted := make(chan func(), 3) // 操作和随后的两次刷新
 	a.post = func(fn func()) { posted <- fn }
 	a.bdRunCard(st, "c")
 	select {
@@ -290,6 +294,21 @@ func TestBdMatrixActions(t *testing.T) {
 	if st.card("c").Column != "todo" || st.card("c").Manual {
 		t.Fatal("恢复任务后错误改变了委派标记")
 	}
+	st.setView(bdViewToday)
+	frames()
+	click("Add task")
+	tt.Type("[self] Read notes")
+	tt.Key(0, ui.KeyEnter)
+	frames()
+	settle()
+	if !st.card("c").Manual || !tt.HasText("[self] Read notes") {
+		t.Fatalf("今天新建的个人待办不可见 %v", tt.Texts())
+	}
+	click("Complete · [self] Read notes")
+	settle()
+	if st.card("c").Column != "done" || tt.HasText("[self] Read notes") {
+		t.Fatal("已完成的任务不应留在今天的清单里")
+	}
 }
 
 func TestBdMatrixLayout(t *testing.T) {
@@ -328,9 +347,6 @@ func TestBdMatrixLayout(t *testing.T) {
 			p := tc.palette
 			tt := ui.NewTester(func(c *ui.Context) {
 				ui.Row(c).Fill().Background(p.Background).Children(func() {
-					if tc.w > 500 {
-						ui.Column(c.Key("nav")).Width(222).FillHeight().Background(p.Card).Children(func() { a.bdPlanNav(c, p, st) })
-					}
 					page := ui.Column(c.Key("page")).Grow(1).Basis(0).MinWidth(0).FillHeight()
 					page.Children(func() { a.bdHeader(c, p); a.bdMatrix(c, p, page.LayoutBounds().W) })
 				})
@@ -366,7 +382,7 @@ func TestBdMatrixLayout(t *testing.T) {
 			if a.bdClock().running(st.timerKey("0-1")) || st.detail != "" {
 				t.Fatal("暂停计时没有生效")
 			}
-			click("Filters")
+			click(i18n.T("board.matrix.filters", "Filters"))
 			if err := tt.ChooseMenuItem(bdImportant() + "  ·  8"); err != nil {
 				t.Fatalf("重要筛选菜单项不存在: %v %v", err, tt.Menu())
 			}

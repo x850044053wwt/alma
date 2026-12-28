@@ -7845,6 +7845,7 @@
             "collabTitle": "Agent 协作",
             "collabView": "协作矩阵",
             "priorityView": "优先级矩阵",
+            "filters": "筛选",
             "todayView": "今天",
             "todayEmpty": "今天没有个人任务",
             "more": "还有 {{count}} 项",

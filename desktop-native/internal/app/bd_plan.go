@@ -180,7 +180,7 @@ func (st *bdState) todayView() bool    { return st.planning() && st.view == bdVi
 func (st *bdState) setView(view bdViewMode) {
 	st.view = view
 	st.filters = bdFilters{}
-	st.todayExpanded = false
+	st.todayExpanded = ""
 	artPrefSet(st.lastKey()+".view", view)
 }
 

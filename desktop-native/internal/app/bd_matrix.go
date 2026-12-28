@@ -156,7 +156,7 @@ func (a *App) bdMatrix(c *ui.Context, p *theme.Palette, width float32) {
 	c.After(time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location()).Sub(now))
 	running := a.bdRunningID(st)
 	if st.todayView() {
-		a.bdTodayPanel(c, p, st, today, width)
+		a.bdTodayPanel(c, p, st, today)
 		return
 	}
 	a.bdMatrixFilters(c, p, st, today, running, width)

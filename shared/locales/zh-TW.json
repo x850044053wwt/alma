@@ -7721,6 +7721,7 @@
             "collabTitle": "Agent 協作",
             "collabView": "協作矩陣",
             "priorityView": "優先級矩陣",
+            "filters": "篩選",
             "todayView": "今天",
             "todayEmpty": "今天沒有個人任務",
             "more": "還有 {{count}} 項",

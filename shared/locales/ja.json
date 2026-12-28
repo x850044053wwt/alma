@@ -7796,6 +7796,7 @@
             "collabTitle": "Agent協働",
             "collabView": "協働マトリクス",
             "priorityView": "優先度マトリクス",
+            "filters": "フィルター",
             "todayView": "今日",
             "todayEmpty": "今日の個人タスクはありません",
             "more": "+{{count}} 件",

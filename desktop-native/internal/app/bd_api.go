@@ -172,7 +172,7 @@ type bdState struct {
 	inflight    int // mutations on their way
 	stale       bool
 
-	todayExpanded bool // Today 卡片是否展开隐藏任务
+	todayExpanded string // 只在展开当天显示所有待办
 
 	// drag: where a dragged card would land
 	overCol string
@@ -470,7 +470,7 @@ func (a *App) bdSelectOf(st *bdState, id string) {
 	}
 	st.boardID = id
 	st.filters, st.planOpen = bdFilters{}, false
-	st.todayExpanded = false
+	st.todayExpanded = ""
 	st.detail = ""
 	st.adding = false
 	if id != "" {

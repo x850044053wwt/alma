@@ -7832,6 +7832,7 @@
       "collabTitle": "Agent iş birliği",
       "collabView": "İş birliği matrisi",
       "priorityView": "Öncelik matrisi",
+      "filters": "Filtreler",
       "todayView": "Bugün",
       "todayEmpty": "Bugün için kişisel görev yok",
       "more": "+{{count}} daha",

@@ -7869,6 +7869,7 @@
             "collabTitle": "Agent 협업",
             "collabView": "협업 매트릭스",
             "priorityView": "우선순위 매트릭스",
+            "filters": "필터",
             "todayView": "오늘",
             "todayEmpty": "오늘 개인 작업이 없어요",
             "more": "+{{count}}개 더",

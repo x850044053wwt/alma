@@ -7784,6 +7784,7 @@
             "collabTitle": "Cộng tác với Agent",
             "collabView": "Ma trận cộng tác",
             "priorityView": "Ma trận ưu tiên",
+            "filters": "Bộ lọc",
             "todayView": "Hôm nay",
             "todayEmpty": "Hôm nay không có việc cá nhân",
             "more": "+{{count}} việc nữa",
