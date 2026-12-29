@@ -456,8 +456,47 @@ func TestB97SendWidget(t *testing.T) {
 		t.Fatalf("injected payload = %s", injectedRaw)
 	}
 
-	// Busy thread without live Go turn rejects cleanly with 409.
+	// Live Node-managed turn injection (when Go does not own the live turn).
 	svc.NodeLessTurn = nil
+	origResp := node.resp
+	node.resp = func(op *jsonx.Object) *jsonx.Object {
+		if op.Val("op") == "inject-part" {
+			o := jsonx.NewObject()
+			o.Set("injected", true)
+			o.Set("messageId", "t--node-live-1")
+			return o
+		}
+		return origResp(op)
+	}
+	got = obj("POST", url, `{"filePath":"`+esc(htmlFile)+`","cardId":"card_test_1","messageId":"t--node-live-1","toolCallId":"tc_node_1"}`, 200)
+	if got.Val("injected") != true || got.Val("messageId") != "t--node-live-1" || jsonx.MarshalString(got.Val("version")) != "3" {
+		t.Fatalf("node-injected answer = %s", jsonx.Marshal(got))
+	}
+	op := node.last(t)
+	if op.Val("op") != "inject-part" || op.Val("threadId") != "t" || op.Val("messageId") != "t--node-live-1" || op.Val("toolCallId") != "tc_node_1" {
+		t.Fatalf("node inject-part op = %s", jsonx.Marshal(op))
+	}
+	partObj, ok := jsonx.AsObject(op.Val("part"))
+	if !ok || partObj.Val("type") != "tool-widgetRenderer" {
+		t.Fatalf("node inject-part part = %s", jsonx.Marshal(op.Val("part")))
+	}
+
+	// Live Node-managed turn with mismatched stale messageId returns 409.
+	node.resp = func(op *jsonx.Object) *jsonx.Object {
+		if op.Val("op") == "inject-part" {
+			o := jsonx.NewObject()
+			o.Set("injected", false)
+			o.Set("mismatch", true)
+			return o
+		}
+		return origResp(op)
+	}
+	if errMsg := obj("POST", url, `{"filePath":"`+esc(htmlFile)+`","messageId":"t--stale"}`, 409).Val("error"); errMsg != "Thread is currently generating" {
+		t.Fatalf("node mismatch conflict = %v", errMsg)
+	}
+
+	// Busy thread where neither Go nor Node claims the live turn rejects cleanly with 409.
+	node.resp = origResp
 	gate.busy = true
 	if errMsg := obj("POST", url, `{"filePath":"`+esc(htmlFile)+`"}`, 409).Val("error"); errMsg != "Thread is currently generating" {
 		t.Fatalf("busy conflict = %v", errMsg)

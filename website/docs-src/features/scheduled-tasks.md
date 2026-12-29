@@ -26,6 +26,7 @@ Alma sets up the task and tells you when it will run. There are three kinds of s
 
 - A reminder you ask for in a chat comes back **into that chat**.
 - Other tasks run in a **new conversation** of their own each time, so they don't clutter the one you're in.
+- When a task that reports to a chat ran in a conversation of its own, you can open that conversation and ask more. From then on it shows in the chat list, under the chat it reports to, until you archive it. The answers stay there; to bring one back, choose **Send to “…”** on that reply (on the phone: hold the reply). It arrives like the task's own result, cards included.
 - If you talk to Alma through a [channel](/settings/), a task can deliver its result to **Telegram, Discord or WeChat** instead.
 
 ## Manage them

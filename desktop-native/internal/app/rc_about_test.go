@@ -89,10 +89,10 @@ func TestRcAboutPageShowsTheHost(t *testing.T) {
 	if _, ok := sh.tt.Find("0.4.2800"); !ok {
 		t.Fatal("the host's version is not shown")
 	}
-	if _, ok := sh.tt.Find("Restart Now"); !ok {
+	if _, ok := sh.tt.Find("Restart now"); !ok {
 		t.Fatal("no Restart Now for the host's downloaded update")
 	}
-	if _, ok := sh.tt.Find("Send Feedback"); ok {
+	if _, ok := sh.tt.Find("Send feedback"); ok {
 		t.Fatal("the remote About shows this computer's page")
 	}
 }

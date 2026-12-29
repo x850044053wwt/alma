@@ -28,8 +28,10 @@ const (
 	Group = "cards"
 	// DefaultShareServerURL is Alma's hosted web card sharing service.
 	DefaultShareServerURL = "https://share.alma.now"
-	// MaxVersionsKept bounds historical snapshot folders kept per card on disk.
-	MaxVersionsKept = 10
+	// MaxRetainedVersions bounds historical snapshot folders kept per card on disk.
+	MaxRetainedVersions = 10
+	// MaxVersionsKept is an alias for MaxRetainedVersions.
+	MaxVersionsKept = MaxRetainedVersions
 )
 
 // AssetEntry describes one bundled companion asset of a card.
@@ -68,7 +70,9 @@ type ShareRecord struct {
 	OwnerToken    string `json:"-"` // never exposed in list API responses
 	Title         string `json:"title"`
 	PublishedHash string `json:"publishedHash"`
+	CurrentHash   string `json:"currentHash,omitempty"`
 	Visibility    string `json:"visibility"`
+	ViewCount     int    `json:"viewCount"`
 	ExpiresAt     string `json:"expiresAt,omitempty"`
 	CreatedAt     string `json:"createdAt"`
 	UpdatedAt     string `json:"updatedAt"`
@@ -104,6 +108,7 @@ CREATE TABLE IF NOT EXISTS shared_cards (
 	title TEXT NOT NULL DEFAULT '',
 	published_hash TEXT NOT NULL,
 	visibility TEXT NOT NULL DEFAULT 'unlisted',
+	view_count INTEGER NOT NULL DEFAULT 0,
 	expires_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
@@ -142,8 +147,46 @@ func (cs *cardStore) open() (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := ensureSharedCardsColumns(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	cs.db = db
 	return db, nil
+}
+
+// ensureSharedCardsColumns idempotently adds columns introduced after the
+// initial shared_cards schema (e.g. view_count).
+func ensureSharedCardsColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(shared_cards)`)
+	if err != nil {
+		return err
+	}
+	has := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		has[strings.ToLower(name)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !has["view_count"] {
+		if _, err := db.Exec(`ALTER TABLE shared_cards ADD COLUMN view_count INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close shuts down the dedicated cards database if open.
@@ -286,28 +329,58 @@ func (cs *cardStore) SaveSnapshot(ctx context.Context, now time.Time, threadID, 
 	}, nil
 }
 
-func (cs *cardStore) pruneOldVersions(cardID string, latest int) {
-	if latest <= MaxVersionsKept {
-		return
+type versionDirEntry struct {
+	version int
+	name    string
+}
+
+func parseVersionDir(name string) (int, bool) {
+	if len(name) < 2 || name[0] != 'v' {
+		return 0, false
 	}
-	entries, err := os.ReadDir(filepath.Join(cs.root, cardID))
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(name[1:])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (cs *cardStore) pruneOldVersions(cardID string, latest int) {
+	cardDir := filepath.Join(cs.root, cardID)
+	entries, err := os.ReadDir(cardDir)
 	if err != nil {
 		return
 	}
-	var vers []int
+	var vers []versionDirEntry
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "v") {
+		if !e.IsDir() {
 			continue
 		}
-		if n, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "v")); err == nil && n > 0 {
-			vers = append(vers, n)
+		if n, ok := parseVersionDir(e.Name()); ok {
+			vers = append(vers, versionDirEntry{version: n, name: e.Name()})
 		}
 	}
-	sort.Ints(vers)
-	for len(vers) > MaxVersionsKept {
-		old := vers[0]
-		vers = vers[1:]
-		_ = os.RemoveAll(cs.versionDir(cardID, old))
+	if len(vers) <= MaxRetainedVersions {
+		return
+	}
+	sort.Slice(vers, func(i, j int) bool {
+		if vers[i].version != vers[j].version {
+			return vers[i].version < vers[j].version
+		}
+		return vers[i].name < vers[j].name
+	})
+	toRemove := len(vers) - MaxRetainedVersions
+	for i := 0; i < len(vers) && toRemove > 0; i++ {
+		if vers[i].version == latest {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(cardDir, vers[i].name))
+		toRemove--
 	}
 }
 
@@ -410,12 +483,16 @@ func (cs *cardStore) GetShare(ctx context.Context, sourceKey string) (*ShareReco
 	}
 	var s ShareRecord
 	err = db.QueryRowContext(ctx, `
-		SELECT source_key, card_id, slug, share_url, server_url, owner_token,
-		       title, published_hash, visibility, expires_at, created_at, updated_at, revoked_at
-		FROM shared_cards WHERE source_key = ?
+		SELECT s.source_key, s.card_id, s.slug, s.share_url, s.server_url, s.owner_token,
+		       s.title, s.published_hash, COALESCE(c.content_hash, ''), s.visibility, s.view_count,
+		       s.expires_at, s.created_at, s.updated_at, s.revoked_at
+		FROM shared_cards s
+		LEFT JOIN artifact_cards c ON c.id = s.card_id AND s.card_id != ''
+		WHERE s.source_key = ?
 	`, sourceKey).Scan(
 		&s.SourceKey, &s.CardID, &s.Slug, &s.ShareURL, &s.ServerURL, &s.OwnerToken,
-		&s.Title, &s.PublishedHash, &s.Visibility, &s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt, &s.RevokedAt,
+		&s.Title, &s.PublishedHash, &s.CurrentHash, &s.Visibility, &s.ViewCount,
+		&s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt, &s.RevokedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -436,12 +513,16 @@ func (cs *cardStore) GetShareBySlug(ctx context.Context, slug string) (*ShareRec
 	}
 	var s ShareRecord
 	err = db.QueryRowContext(ctx, `
-		SELECT source_key, card_id, slug, share_url, server_url, owner_token,
-		       title, published_hash, visibility, expires_at, created_at, updated_at, revoked_at
-		FROM shared_cards WHERE slug = ?
+		SELECT s.source_key, s.card_id, s.slug, s.share_url, s.server_url, s.owner_token,
+		       s.title, s.published_hash, COALESCE(c.content_hash, ''), s.visibility, s.view_count,
+		       s.expires_at, s.created_at, s.updated_at, s.revoked_at
+		FROM shared_cards s
+		LEFT JOIN artifact_cards c ON c.id = s.card_id AND s.card_id != ''
+		WHERE s.slug = ?
 	`, slug).Scan(
 		&s.SourceKey, &s.CardID, &s.Slug, &s.ShareURL, &s.ServerURL, &s.OwnerToken,
-		&s.Title, &s.PublishedHash, &s.Visibility, &s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt, &s.RevokedAt,
+		&s.Title, &s.PublishedHash, &s.CurrentHash, &s.Visibility, &s.ViewCount,
+		&s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt, &s.RevokedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -458,11 +539,13 @@ func (cs *cardStore) ListActiveShares(ctx context.Context) ([]ShareRecord, error
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, `
-		SELECT source_key, card_id, slug, share_url, server_url, owner_token,
-		       title, published_hash, visibility, expires_at, created_at, updated_at, revoked_at
-		FROM shared_cards
-		WHERE revoked_at = ''
-		ORDER BY updated_at DESC
+		SELECT s.source_key, s.card_id, s.slug, s.share_url, s.server_url, s.owner_token,
+		       s.title, s.published_hash, COALESCE(c.content_hash, ''), s.visibility, s.view_count,
+		       s.expires_at, s.created_at, s.updated_at, s.revoked_at
+		FROM shared_cards s
+		LEFT JOIN artifact_cards c ON c.id = s.card_id AND s.card_id != ''
+		WHERE s.revoked_at = ''
+		ORDER BY s.updated_at DESC
 	`)
 	if err != nil {
 		return nil, err
@@ -473,7 +556,8 @@ func (cs *cardStore) ListActiveShares(ctx context.Context) ([]ShareRecord, error
 		var s ShareRecord
 		if err := rows.Scan(
 			&s.SourceKey, &s.CardID, &s.Slug, &s.ShareURL, &s.ServerURL, &s.OwnerToken,
-			&s.Title, &s.PublishedHash, &s.Visibility, &s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt, &s.RevokedAt,
+			&s.Title, &s.PublishedHash, &s.CurrentHash, &s.Visibility, &s.ViewCount,
+			&s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt, &s.RevokedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -487,11 +571,15 @@ func (cs *cardStore) UpsertShare(ctx context.Context, s *ShareRecord) error {
 	if err != nil {
 		return err
 	}
+	vis := s.Visibility
+	if vis == "" {
+		vis = "unlisted"
+	}
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO shared_cards (
 			source_key, card_id, slug, share_url, server_url, owner_token,
-			title, published_hash, visibility, expires_at, created_at, updated_at, revoked_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+			title, published_hash, visibility, view_count, expires_at, created_at, updated_at, revoked_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
 		ON CONFLICT(source_key) DO UPDATE SET
 			card_id = excluded.card_id,
 			slug = excluded.slug,
@@ -501,11 +589,28 @@ func (cs *cardStore) UpsertShare(ctx context.Context, s *ShareRecord) error {
 			title = excluded.title,
 			published_hash = excluded.published_hash,
 			visibility = excluded.visibility,
+			view_count = excluded.view_count,
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at,
 			revoked_at = ''
 	`, s.SourceKey, s.CardID, s.Slug, s.ShareURL, s.ServerURL, s.OwnerToken,
-		s.Title, s.PublishedHash, s.Visibility, s.ExpiresAt, s.CreatedAt, s.UpdatedAt)
+		s.Title, s.PublishedHash, vis, s.ViewCount, s.ExpiresAt, s.CreatedAt, s.UpdatedAt)
+	return err
+}
+
+func (cs *cardStore) UpdateShareStats(ctx context.Context, sourceKey, visibility string, viewCount int, expiresAt, updatedAt string) error {
+	db, err := cs.open()
+	if err != nil {
+		return err
+	}
+	if visibility == "" {
+		visibility = "unlisted"
+	}
+	_, err = db.ExecContext(ctx, `
+		UPDATE shared_cards
+		SET visibility = ?, view_count = ?, expires_at = ?, updated_at = ?
+		WHERE source_key = ? AND revoked_at = ''
+	`, visibility, viewCount, expiresAt, updatedAt, sourceKey)
 	return err
 }
 

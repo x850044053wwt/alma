@@ -134,12 +134,18 @@ func agyBoxEdges(lines []string) (top, bottom int) {
 		if !agyRule(lines[top]) {
 			continue
 		}
-		if !slices.ContainsFunc(lines[top+1:bottom], herdrtranscript.AgyTaskRow) || strings.HasPrefix(strings.TrimSpace(lines[top+1]), ">") {
+		if !slices.ContainsFunc(lines[top+1:bottom], agyPanelRow) || strings.HasPrefix(strings.TrimSpace(lines[top+1]), ">") {
 			return top, bottom
 		}
 		bottom = top
 	}
 	return -1, bottom
+}
+
+// agyPanelRow is whether line is a row of agy's panel under its input box
+// (background tasks, subagents, swarm status, or overflow "↓ 1 more").
+func agyPanelRow(line string) bool {
+	return agyTaskRe.MatchString(strings.TrimFunc(line, isFrame))
 }
 
 // agyQueuedID stays the same while a message waits: its place, and how it

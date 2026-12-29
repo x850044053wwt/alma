@@ -458,7 +458,17 @@ func BundleFromFile(filePath string, extraAssets []string) (*Bundle, string, err
 	return b, real, nil
 }
 
+// ContentHashHTML computes the canonical SHA-256 hex digest of a raw HTML
+// widget without companion local assets, matching BundleFromHTML(raw, "", nil).
+func ContentHashHTML(htmlContent string) string {
+	sum := sha256.Sum256([]byte(htmlContent))
+	return hex.EncodeToString(sum[:])
+}
+
 func computeBundleHash(htmlContent string, assets []BundledAsset) string {
+	if len(assets) == 0 {
+		return ContentHashHTML(htmlContent)
+	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(htmlContent))
 	names := make([]string, 0, len(assets))

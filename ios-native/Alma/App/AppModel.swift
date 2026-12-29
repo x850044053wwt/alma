@@ -226,6 +226,11 @@ final class AppModel {
     }
     /// The GTD layout's labels (GET /api/thread-labels).
     private(set) var threadLabels: [ThreadLabel] = []
+    /// The Smart layout's AI-generated categories (GET /api/smart-categories).
+    private(set) var smartCategories = SmartCategoriesState.empty
+    private(set) var smartCategoriesLoaded = false
+    @ObservationIgnored private var smartCategoriesLoading = false
+    @ObservationIgnored private var smartAutoTriggered = false
     /// This Mac's chats as the phone last saw them (see ThreadCache).
     var threadCache: ThreadCache? {
         #if DEBUG
@@ -513,6 +518,7 @@ final class AppModel {
         }
         PairingStore.remove(id)
         MacScope.forget(id)
+        CardShareStore.shared.clear(computer: id)
         pairings = PairingStore.loadAll()
         guard isActive else {
             if boards.computer == id { boards.reset() }
@@ -555,6 +561,10 @@ final class AppModel {
         settingsFresh = false
         workspaces = []
         threadLabels = []
+        smartCategories = .empty
+        smartCategoriesLoaded = false
+        smartCategoriesLoading = false
+        smartAutoTriggered = false
         threadsLoaded = false
         models = []
         generatingIds = []
@@ -573,6 +583,8 @@ final class AppModel {
         generatingSeenAt = [:]
         personalRuns.reset()
         boards.reset()
+        CardShareStore.shared.invalidate(computer: pairing?.id)
+        CardShareStore.shared.clear(computer: nil)
         requestedThreadId = nil
         landOnAnswerThreadId = nil
         landOnAnswerAskedAt = nil
@@ -1266,7 +1278,7 @@ final class AppModel {
     /// Asks the computer every two seconds until it is back from the
     /// restart: nothing else would. Through the relay the phone's own link
     /// may outlive the computer's restart, so no connect or resume comes to
-    /// ask again, and Settings said "Restarting to Update…" beside the old
+    /// ask again, and Settings said "Restarting to update…" beside the old
     /// version long after the computer was back on the new one.
     private func followDesktopRestart(_ restart: DesktopRestart) {
         desktopRestartPoll?.cancel()
@@ -3043,10 +3055,13 @@ final class AppModel {
             // The payload names the board (none: the list); what's shown is refetched.
             boards.changed(boardId: e.data["boardId"]?.string, api: api)
         case "card_share_updated":
-            CardShareStore.shared.applyEvent(e.data)
+            CardShareStore.shared.applyEvent(e.data, computer: pairing?.id)
         case "workspace_created", "workspace_updated", "workspace_deleted":
             // Same as the desktop hook: the payload is a hint, the list is the truth.
             Task { await refreshWorkspaces() }
+        case "smart_categories_updated":
+            smartCategories = SmartCategoriesState(e.data)
+            smartCategoriesLoaded = true
         default:
             break
         }
@@ -3059,6 +3074,73 @@ final class AppModel {
 }
 
 // MARK: New Replies
+
+extension AppModel {
+    func resetSmartAutoTrigger() {
+        smartAutoTriggered = false
+    }
+
+    func loadSmartCategories(autoClassify: Bool = false) async {
+        guard let api, !smartCategoriesLoading else {
+            if autoClassify, smartCategoriesLoaded {
+                await maybeAutoClassifySmart()
+            }
+            return
+        }
+        smartCategoriesLoading = true
+        defer { smartCategoriesLoading = false }
+        if let state = try? await api.smartCategories(), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+        if autoClassify {
+            await maybeAutoClassifySmart()
+        }
+    }
+
+    private func maybeAutoClassifySmart() async {
+        guard !smartAutoTriggered, !smartCategories.running, smartCategories.errorCode != "no_tool_model" else { return }
+        let ids = threads.filter { !$0.isArchived && !$0.isBackgroundRun }.map(\.id)
+        guard smartCategories.hasUnassigned(ids: ids) else { return }
+        smartAutoTriggered = true
+        await classifySmartCategories(mode: "incremental")
+    }
+
+    func classifySmartCategories(mode: String = "recluster") async {
+        guard let api else { return }
+        let lang = Locale.preferredLanguages.first ?? ""
+        if let state = try? await api.classifySmartCategories(mode: mode, language: lang), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+
+    func assignSmartCategory(threadId: String, categoryId: String) async {
+        guard let api else { return }
+        if let state = try? await api.assignSmartCategory(threadId: threadId, categoryId: categoryId), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+
+    func renameSmartCategory(id: String, name: String) async {
+        guard let api else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let state = try? await api.renameSmartCategory(id: id, name: trimmed), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+
+    func removeSmartCategory(id: String) async {
+        guard let api else { return }
+        if let state = try? await api.removeSmartCategory(id: id), self.api === api {
+            smartCategories = state
+            smartCategoriesLoaded = true
+        }
+    }
+}
 
 extension AppModel {
     private var unseenKey: String { MacScope.active("threads.unseen") }
@@ -3340,7 +3422,7 @@ extension AppModel {
     /// What that computer says about chats an aside does not show.
     nonisolated static let asideSkips: Set<String> = [
         "lead_changed", "personal_state_changed", "bot_state_changed", "room_state_changed", "thread_read", "pats_updated",
-        "legion_changed", "board_changed", "card_share_updated", "workspace_created", "workspace_updated", "workspace_deleted",
+        "legion_changed", "board_changed", "workspace_created", "workspace_updated", "workspace_deleted",
     ]
     /// An Alma without side chats is asked again after this: it updates.
     nonisolated static let sideAnswerStays: TimeInterval = 300

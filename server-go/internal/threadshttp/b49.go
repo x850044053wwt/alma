@@ -857,8 +857,8 @@ func effRows(msgs []any) ([]effRow, error) {
 func (s *Service) activePathThread(r *http.Request, db *sql.DB, id string) (*jsonx.Object, error) {
 	live := s.GoOwned != nil && s.GoOwned(id)
 	if readRepairInGo() {
-		if err := repairForRead(r.Context(), db, id, live); err != nil {
-			return nil, err
+		if t, err := repairAndRead(r.Context(), db, id, live); err != nil || t != nil {
+			return t, err
 		}
 	}
 	var t *jsonx.Object

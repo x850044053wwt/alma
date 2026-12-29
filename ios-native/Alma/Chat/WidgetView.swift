@@ -6,6 +6,7 @@
 // assets (`./assets/...` or Herdr sibling images) are transparently fetched
 // over the active LAN/Relay backend via a custom `alma-card://` scheme handler.
 
+import CryptoKit
 import SwiftUI
 import UIKit
 import WebKit
@@ -27,14 +28,23 @@ extension Part {
 
 // MARK: - Share state store
 
-struct CardShareInfo: Equatable, Sendable {
+struct CardShareInfo: Identifiable, Equatable, Sendable {
+    var id: String { sourceKey }
     let sourceKey: String
     let cardId: String
     let slug: String
     let shareUrl: String
+    let serverUrl: String
     let title: String
+    let publishedHash: String
+    let currentHash: String
+    let visibility: String
+    let viewCount: Int
     let expiresAt: String
+    let createdAt: String
     let updatedAt: String
+
+    var isPasscodeProtected: Bool { visibility == "passcode" }
 
     init?(_ v: JSONValue?) {
         guard let sk = v?["sourceKey"]?.string, !sk.isEmpty,
@@ -44,50 +54,204 @@ struct CardShareInfo: Equatable, Sendable {
         cardId = v?["cardId"]?.string ?? ""
         self.slug = slug
         shareUrl = url
+        serverUrl = v?["serverUrl"]?.string ?? ""
         title = v?["title"]?.string ?? ""
+        publishedHash = v?["publishedHash"]?.string ?? ""
+        currentHash = v?["currentHash"]?.string ?? ""
+        let vis = v?["visibility"]?.string ?? ""
+        visibility = vis.isEmpty ? "unlisted" : vis
+        viewCount = max(0, v?["viewCount"]?.int ?? 0)
         expiresAt = v?["expiresAt"]?.string ?? ""
+        createdAt = v?["createdAt"]?.string ?? ""
         updatedAt = v?["updatedAt"]?.string ?? ""
     }
+
+    /// True when the local card (via server `currentHash`) or raw HTML widget
+    /// (via SHA-256 of `rawHTML`) differs from the published snapshot hash.
+    func hasUpdate(rawHTML: String? = nil) -> Bool {
+        guard !publishedHash.isEmpty else { return false }
+        if !currentHash.isEmpty {
+            return currentHash != publishedHash
+        }
+        if cardId.isEmpty, let rawHTML, !rawHTML.isEmpty {
+            return Self.sha256Hex(rawHTML) != publishedHash
+        }
+        return false
+    }
+
+    static func sha256Hex(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct CardShareConfig: Equatable, Sendable {
+    static let defaultURL = "https://share.alma.now"
+    let shareServerUrl: String
+    let defaultShareServerUrl: String
+    let hasToken: Bool
+
+    init(_ v: JSONValue?) {
+        let def = v?["defaultShareServerUrl"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultURL
+        defaultShareServerUrl = def
+        shareServerUrl = v?["shareServerUrl"]?.string ?? ""
+        hasToken = v?["hasToken"]?.bool == true
+    }
+
+    var effectiveServerUrl: String {
+        let trimmed = shareServerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultShareServerUrl : trimmed
+    }
+}
+
+struct CardShareBucket: Equatable, Sendable {
+    var shares: [String: CardShareInfo] = [:]
+    var busy: Set<String> = []
+    var errors: [String: String] = [:]
+    var loaded = false
+    var refreshing = false
+    var serverUrl: String = ""
+    var config: CardShareConfig?
+    var configError: String?
 }
 
 @MainActor
 @Observable
 final class CardShareStore {
     static let shared = CardShareStore()
-    var shares: [String: CardShareInfo] = [:]
-    var busy: Set<String> = []
-    var errors: [String: String] = [:]
-    private var loaded = false
+    static let primaryBucketKey = "__primary__"
 
-    func applyEvent(_ data: JSONValue) {
-        guard let sk = data["sourceKey"]?.string, !sk.isEmpty else { return }
-        if data["revoked"]?.bool == true {
-            shares.removeValue(forKey: sk)
-            return
-        }
-        if let info = CardShareInfo(data["share"]) {
-            shares[sk] = info
+    var buckets: [String: CardShareBucket] = [:]
+
+    static func bucketKey(computer: String?) -> String {
+        if let computer, !computer.isEmpty { return computer }
+        return primaryBucketKey
+    }
+
+    func shares(for computer: String?) -> [String: CardShareInfo] {
+        buckets[Self.bucketKey(computer: computer)]?.shares ?? [:]
+    }
+
+    func share(for sourceKey: String, computer: String?) -> CardShareInfo? {
+        buckets[Self.bucketKey(computer: computer)]?.shares[sourceKey]
+    }
+
+    func sortedShares(for computer: String?) -> [CardShareInfo] {
+        shares(for: computer).values.sorted { a, b in
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+            return a.sourceKey < b.sourceKey
         }
     }
 
-    func loadIfNeeded(backend: any Backend) async {
-        guard !loaded else { return }
-        loaded = true
+    func isBusy(_ sourceKey: String, computer: String?) -> Bool {
+        buckets[Self.bucketKey(computer: computer)]?.busy.contains(sourceKey) == true
+    }
+
+    func isRefreshing(computer: String?) -> Bool {
+        buckets[Self.bucketKey(computer: computer)]?.refreshing == true
+    }
+
+    func isLoaded(computer: String?) -> Bool {
+        buckets[Self.bucketKey(computer: computer)]?.loaded == true
+    }
+
+    func error(for sourceKey: String, computer: String?) -> String? {
+        buckets[Self.bucketKey(computer: computer)]?.errors[sourceKey]
+    }
+
+    func config(for computer: String?) -> CardShareConfig? {
+        buckets[Self.bucketKey(computer: computer)]?.config
+    }
+
+    func configError(for computer: String?) -> String? {
+        buckets[Self.bucketKey(computer: computer)]?.configError
+    }
+
+    func invalidate(computer: String?) {
+        let key = Self.bucketKey(computer: computer)
+        buckets[key]?.loaded = false
+    }
+
+    func clear(computer: String?) {
+        buckets.removeValue(forKey: Self.bucketKey(computer: computer))
+    }
+
+    func clearAll() {
+        buckets.removeAll()
+    }
+
+    func applyEvent(_ data: JSONValue, computer: String? = nil) {
+        guard let sk = data["sourceKey"]?.string, !sk.isEmpty else { return }
+        let key = Self.bucketKey(computer: computer)
+        if data["revoked"]?.bool == true {
+            buckets[key]?.shares.removeValue(forKey: sk)
+            return
+        }
+        if let info = CardShareInfo(data["share"]) {
+            var bucket = buckets[key] ?? CardShareBucket()
+            bucket.shares[sk] = info
+            buckets[key] = bucket
+        }
+    }
+
+    func loadIfNeeded(backend: any Backend, computer: String? = nil) async {
+        let key = Self.bucketKey(computer: computer)
+        guard buckets[key]?.loaded != true else { return }
+        var initial = buckets[key] ?? CardShareBucket()
+        initial.loaded = true
+        buckets[key] = initial
         do {
             let r = try await backend.get("/api/cards/shares")
-            guard r.isOK, let arr = r.json?["shares"]?.array else { return }
+            guard r.isOK, let arr = r.json?["shares"]?.array else {
+                buckets[key]?.loaded = false
+                return
+            }
             var map: [String: CardShareInfo] = [:]
             for item in arr {
                 if let info = CardShareInfo(item) { map[info.sourceKey] = info }
             }
-            shares = map
+            var bucket = buckets[key] ?? CardShareBucket()
+            bucket.shares = map
+            bucket.loaded = true
+            if let s = r.json?["serverUrl"]?.string { bucket.serverUrl = s }
+            buckets[key] = bucket
         } catch {
-            loaded = false
+            buckets[key]?.loaded = false
+        }
+    }
+
+    @discardableResult
+    func refresh(backend: any Backend, computer: String? = nil) async -> String? {
+        let key = Self.bucketKey(computer: computer)
+        var start = buckets[key] ?? CardShareBucket()
+        start.refreshing = true
+        buckets[key] = start
+        defer { buckets[key]?.refreshing = false }
+
+        do {
+            let r = try await backend.get("/api/cards/shares?refresh=1")
+            guard r.isOK, let arr = r.json?["shares"]?.array else {
+                return r.json?["error"]?.string ?? String(localized: "Failed to load shared pages")
+            }
+            var map: [String: CardShareInfo] = [:]
+            for item in arr {
+                if let info = CardShareInfo(item) { map[info.sourceKey] = info }
+            }
+            var bucket = buckets[key] ?? CardShareBucket()
+            bucket.shares = map
+            bucket.loaded = true
+            if let s = r.json?["serverUrl"]?.string { bucket.serverUrl = s }
+            buckets[key] = bucket
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
     func share(
         backend: any Backend,
+        computer: String? = nil,
         sourceKey: String,
         cardID: String,
         title: String,
@@ -96,18 +260,23 @@ final class CardShareStore {
         herdrPane: String,
         herdrPath: String,
         dark: Bool,
-        expiresInDays: Int = 0
+        expiresInDays: Int? = nil,
+        passcode: String? = nil
     ) async -> CardShareInfo? {
-        guard !busy.contains(sourceKey) else { return shares[sourceKey] }
-        busy.insert(sourceKey)
-        errors.removeValue(forKey: sourceKey)
-        defer { busy.remove(sourceKey) }
+        let key = Self.bucketKey(computer: computer)
+        guard !isBusy(sourceKey, computer: computer) else { return share(for: sourceKey, computer: computer) }
+        var start = buckets[key] ?? CardShareBucket()
+        start.busy.insert(sourceKey)
+        start.errors.removeValue(forKey: sourceKey)
+        buckets[key] = start
+        defer { buckets[key]?.busy.remove(sourceKey) }
 
         var obj: [String: JSONValue] = [
             "sourceKey": .string(sourceKey),
             "dark": .bool(dark),
-            "expiresInDays": .number(Double(expiresInDays)),
         ]
+        if let expiresInDays { obj["expiresInDays"] = .number(Double(expiresInDays)) }
+        if let passcode { obj["passcode"] = .string(passcode) }
         if !cardID.isEmpty { obj["cardId"] = .string(cardID) }
         if !title.isEmpty { obj["title"] = .string(title) }
         if !description.isEmpty { obj["description"] = .string(description) }
@@ -118,21 +287,29 @@ final class CardShareStore {
         do {
             let r = try await backend.post("/api/cards/share", json: .object(obj))
             if r.isOK, let info = CardShareInfo(r.json) {
-                shares[sourceKey] = info
+                var bucket = buckets[key] ?? CardShareBucket()
+                bucket.shares[sourceKey] = info
+                buckets[key] = bucket
                 return info
             }
-            errors[sourceKey] = r.json?["error"]?.string ?? "Share failed (\(r.status))"
+            let msg = r.json?["error"]?.string ?? String(localized: "Share failed (\(r.status))")
+            buckets[key]?.errors[sourceKey] = msg
         } catch {
-            errors[sourceKey] = error.localizedDescription
+            buckets[key]?.errors[sourceKey] = error.localizedDescription
         }
         return nil
     }
 
-    func updateExpiry(backend: any Backend, sourceKey: String, slug: String, days: Int) async {
-        guard !busy.contains(sourceKey) else { return }
-        busy.insert(sourceKey)
-        errors.removeValue(forKey: sourceKey)
-        defer { busy.remove(sourceKey) }
+    @discardableResult
+    func updateExpiry(backend: any Backend, computer: String? = nil, sourceKey: String, slug: String, days: Int) async -> Bool {
+        let key = Self.bucketKey(computer: computer)
+        guard !isBusy(sourceKey, computer: computer) else { return false }
+        var start = buckets[key] ?? CardShareBucket()
+        start.busy.insert(sourceKey)
+        start.errors.removeValue(forKey: sourceKey)
+        buckets[key] = start
+        defer { buckets[key]?.busy.remove(sourceKey) }
+
         let body: JSONValue = .object([
             "sourceKey": .string(sourceKey),
             "slug": .string(slug),
@@ -141,20 +318,58 @@ final class CardShareStore {
         do {
             let r = try await backend.request("PATCH", "/api/cards/share", headers: ["content-type": "application/json"], body: body.encoded())
             if r.isOK, let info = CardShareInfo(r.json) {
-                shares[sourceKey] = info
-            } else {
-                errors[sourceKey] = r.json?["error"]?.string ?? "Failed to update expiry"
+                var bucket = buckets[key] ?? CardShareBucket()
+                bucket.shares[sourceKey] = info
+                buckets[key] = bucket
+                return true
             }
+            buckets[key]?.errors[sourceKey] = r.json?["error"]?.string ?? String(localized: "Failed to update expiry")
         } catch {
-            errors[sourceKey] = error.localizedDescription
+            buckets[key]?.errors[sourceKey] = error.localizedDescription
         }
+        return false
     }
 
-    func unshare(backend: any Backend, sourceKey: String, slug: String) async {
-        guard !busy.contains(sourceKey) else { return }
-        busy.insert(sourceKey)
-        errors.removeValue(forKey: sourceKey)
-        defer { busy.remove(sourceKey) }
+    @discardableResult
+    func updatePasscode(backend: any Backend, computer: String? = nil, sourceKey: String, slug: String, passcode: String) async -> Bool {
+        let key = Self.bucketKey(computer: computer)
+        guard !isBusy(sourceKey, computer: computer) else { return false }
+        var start = buckets[key] ?? CardShareBucket()
+        start.busy.insert(sourceKey)
+        start.errors.removeValue(forKey: sourceKey)
+        buckets[key] = start
+        defer { buckets[key]?.busy.remove(sourceKey) }
+
+        let body: JSONValue = .object([
+            "sourceKey": .string(sourceKey),
+            "slug": .string(slug),
+            "passcode": .string(passcode),
+        ])
+        do {
+            let r = try await backend.request("PATCH", "/api/cards/share", headers: ["content-type": "application/json"], body: body.encoded())
+            if r.isOK, let info = CardShareInfo(r.json) {
+                var bucket = buckets[key] ?? CardShareBucket()
+                bucket.shares[sourceKey] = info
+                buckets[key] = bucket
+                return true
+            }
+            buckets[key]?.errors[sourceKey] = r.json?["error"]?.string ?? String(localized: "Failed to update passcode")
+        } catch {
+            buckets[key]?.errors[sourceKey] = error.localizedDescription
+        }
+        return false
+    }
+
+    @discardableResult
+    func unshare(backend: any Backend, computer: String? = nil, sourceKey: String, slug: String) async -> Bool {
+        let key = Self.bucketKey(computer: computer)
+        guard !isBusy(sourceKey, computer: computer) else { return false }
+        var start = buckets[key] ?? CardShareBucket()
+        start.busy.insert(sourceKey)
+        start.errors.removeValue(forKey: sourceKey)
+        buckets[key] = start
+        defer { buckets[key]?.busy.remove(sourceKey) }
+
         var comps = URLComponents()
         comps.path = "/api/cards/share"
         comps.queryItems = [
@@ -164,12 +379,82 @@ final class CardShareStore {
         do {
             let r = try await backend.delete(comps.string ?? "/api/cards/share")
             if r.isOK {
-                shares.removeValue(forKey: sourceKey)
-            } else {
-                errors[sourceKey] = r.json?["error"]?.string ?? "Failed to stop sharing"
+                buckets[key]?.shares.removeValue(forKey: sourceKey)
+                return true
             }
+            buckets[key]?.errors[sourceKey] = r.json?["error"]?.string ?? String(localized: "Failed to stop sharing")
         } catch {
-            errors[sourceKey] = error.localizedDescription
+            buckets[key]?.errors[sourceKey] = error.localizedDescription
+        }
+        return false
+    }
+
+    @discardableResult
+    func loadConfig(backend: any Backend, computer: String? = nil) async -> CardShareConfig? {
+        let key = Self.bucketKey(computer: computer)
+        buckets[key]?.configError = nil
+        do {
+            let r = try await backend.get("/api/cards/config")
+            guard r.isOK, let json = r.json else {
+                var bucket = buckets[key] ?? CardShareBucket()
+                bucket.configError = r.json?["error"]?.string ?? String(localized: "Failed to load share server settings")
+                buckets[key] = bucket
+                return nil
+            }
+            let cfg = CardShareConfig(json)
+            var bucket = buckets[key] ?? CardShareBucket()
+            bucket.config = cfg
+            bucket.configError = nil
+            buckets[key] = bucket
+            return cfg
+        } catch {
+            var bucket = buckets[key] ?? CardShareBucket()
+            bucket.configError = error.localizedDescription
+            buckets[key] = bucket
+            return nil
+        }
+    }
+
+    @discardableResult
+    func saveConfig(
+        backend: any Backend,
+        computer: String? = nil,
+        shareServerUrl: String? = nil,
+        shareToken: String? = nil,
+        clearToken: Bool = false
+    ) async -> CardShareConfig? {
+        let key = Self.bucketKey(computer: computer)
+        buckets[key]?.configError = nil
+        var obj: [String: JSONValue] = [:]
+        if let shareServerUrl { obj["shareServerUrl"] = .string(shareServerUrl) }
+        if clearToken {
+            obj["clearToken"] = .bool(true)
+        } else if let shareToken, !shareToken.isEmpty {
+            obj["shareToken"] = .string(shareToken)
+        }
+        do {
+            let r = try await backend.put("/api/cards/config", json: .object(obj))
+            guard r.isOK else {
+                var bucket = buckets[key] ?? CardShareBucket()
+                bucket.configError = r.json?["error"]?.string ?? String(localized: "Failed to save share server settings")
+                buckets[key] = bucket
+                return nil
+            }
+            if let json = r.json,
+               json["defaultShareServerUrl"] != nil || json["hasToken"] != nil || json["shareServerUrl"] != nil {
+                let cfg = CardShareConfig(json)
+                var bucket = buckets[key] ?? CardShareBucket()
+                bucket.config = cfg
+                bucket.configError = nil
+                buckets[key] = bucket
+                return cfg
+            }
+            return await loadConfig(backend: backend, computer: computer)
+        } catch {
+            var bucket = buckets[key] ?? CardShareBucket()
+            bucket.configError = error.localizedDescription
+            buckets[key] = bucket
+            return nil
         }
     }
 }
@@ -268,6 +553,7 @@ struct WidgetView: View {
 
     @AppEnvironment private var app
     @Environment(ThreadModel.self) private var thread: ThreadModel?
+    @Environment(\.herdrComputer) private var envComputer
     @Environment(\.colorScheme) private var scheme
     @State private var document: String?
     @State private var height: CGFloat = 0
@@ -281,7 +567,7 @@ struct WidgetView: View {
     private var seamless: Bool { part?.widgetSeamless ?? false }
     private var title: String {
         let t = (titleOverride ?? part?.widgetTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.isEmpty ? String(localized: "Interactive Card") : t
+        return t.isEmpty ? String(localized: "Interactive card") : t
     }
     private var subtitle: String {
         (descriptionOverride ?? part?.widgetDescription ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -298,16 +584,35 @@ struct WidgetView: View {
         if !herdrPane.isEmpty && !herdrPath.isEmpty { return WidgetAssetRewrite.herdrAssets(html, pane: herdrPane, htmlPath: herdrPath) }
         return html
     }
+    private var canHashRawHTML: Bool {
+        guard cardID.isEmpty else { return false }
+        if herdrPane.isEmpty && herdrPath.isEmpty { return true }
+        return resolvedHTML == html && !html.contains("url(")
+    }
     private var key: String { WidgetDocumentCache.key(resolvedHTML, cardID: cardID, dark: scheme == .dark) }
+    private var backendComputer: String? {
+        if let computer, !computer.isEmpty { return computer }
+        if let envComputer, !envComputer.isEmpty { return envComputer }
+        return nil
+    }
     private var activeBackend: (any Backend)? {
-        if let computer, let b = app.backend(on: computer) { return b }
+        if let c = backendComputer, let b = app.backend(on: c) { return b }
         return app.api?.backend
+    }
+    private var storeComputer: String? {
+        if let c = backendComputer { return c }
+        return app.pairing?.id
     }
 
     var body: some View {
+        let share = CardShareStore.shared.share(for: sourceKey, computer: storeComputer)
+        let hasUpdate = share?.hasUpdate(rawHTML: canHashRawHTML ? html : nil) == true
+
         cardRoot
-            .task(id: key) {
-                if let b = activeBackend { await CardShareStore.shared.loadIfNeeded(backend: b) }
+            .task(id: "\(storeComputer ?? CardShareStore.primaryBucketKey)|\(key)") {
+                if let b = activeBackend {
+                    await CardShareStore.shared.loadIfNeeded(backend: b, computer: storeComputer)
+                }
                 await load()
             }
             .sheet(isPresented: $showFullScreen) {
@@ -318,7 +623,7 @@ struct WidgetView: View {
                         backend: activeBackend,
                         onShare: {
                             showFullScreen = false
-                            if CardShareStore.shared.shares[sourceKey] != nil {
+                            if CardShareStore.shared.share(for: sourceKey, computer: storeComputer) != nil {
                                 showShareSheet = true
                             } else {
                                 Task { await publishAndShare() }
@@ -332,14 +637,16 @@ struct WidgetView: View {
                 WidgetShareManageSheet(
                     title: title,
                     sourceKey: sourceKey,
+                    computer: storeComputer,
                     backend: activeBackend,
+                    hasUpdate: hasUpdate,
                     onUpdate: { Task { _ = await publish() } },
                     onSystemShare: { url in
                         showShareSheet = false
                         activityURL = url
                     }
                 )
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
             }
             .sheet(item: Binding(
                 get: { activityURL.map { ExportedFiles(urls: [$0]) } },
@@ -383,8 +690,9 @@ struct WidgetView: View {
 
     private var cardHeader: some View {
         let store = CardShareStore.shared
-        let share = store.shares[sourceKey]
-        let isBusy = store.busy.contains(sourceKey)
+        let share = store.share(for: sourceKey, computer: storeComputer)
+        let isBusy = store.isBusy(sourceKey, computer: storeComputer)
+        let hasUpdate = share?.hasUpdate(rawHTML: canHashRawHTML ? html : nil) == true
 
         return HStack(spacing: 8) {
             HStack(spacing: 6) {
@@ -399,23 +707,58 @@ struct WidgetView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Theme.Surface.code, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                if share != nil {
+                if let share {
                     Button {
                         Haptics.selection()
                         showShareSheet = true
                     } label: {
                         HStack(spacing: 4) {
-                            Circle().fill(Color.green).frame(width: 6, height: 6)
+                            Circle().fill(Theme.Status.done).frame(width: 6, height: 6)
+                            if share.isPasscodeProtected {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Theme.Status.done)
+                            }
                             Text("Shared")
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.green)
+                                .foregroundStyle(Theme.Status.done)
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.14), in: Capsule())
+                        .background(Theme.Status.done.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(Text("Manage shared link"))
+                }
+                if hasUpdate {
+                    Button {
+                        Haptics.impact(.light)
+                        Task {
+                            if await publish() != nil {
+                                Haptics.notify(.success)
+                            } else {
+                                Haptics.notify(.error)
+                                showShareSheet = true
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Circle().fill(Theme.Status.waiting).frame(width: 5, height: 5)
+                            Text("Update")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.Status.waiting)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Theme.Status.waiting.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(Text("Update published page"))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -491,6 +834,7 @@ struct WidgetView: View {
         guard let b = activeBackend else { return nil }
         return await CardShareStore.shared.share(
             backend: b,
+            computer: storeComputer,
             sourceKey: sourceKey,
             cardID: cardID,
             title: title,
@@ -561,6 +905,35 @@ struct WidgetView: View {
     }
 }
 
+// MARK: - Share Formatting Helpers
+
+enum CardShareFormat {
+    static func views(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 view") : String(localized: "\(count) views")
+    }
+
+    static func expiry(_ expiresAt: String) -> String {
+        expiresAt.isEmpty
+            ? String(localized: "Never expires")
+            : String(localized: "Expires \(String(expiresAt.prefix(10)))")
+    }
+
+    /// A page in one quiet line. `expiry`: also say that it never expires.
+    static func about(_ share: CardShareInfo, expiry always: Bool = false) -> String {
+        var parts = [views(share.viewCount)]
+        if always || !share.expiresAt.isEmpty { parts.append(expiry(share.expiresAt)) }
+        if share.isPasscodeProtected { parts.append(String(localized: "Passcode")) }
+        if share.hasUpdate() { parts.append(String(localized: "Update available")) }
+        return parts.joined(separator: " · ")
+    }
+
+    static func expirationMenuTitle(_ expiresAt: String) -> String {
+        expiresAt.isEmpty
+            ? String(localized: "Expiration: Never")
+            : String(localized: "Expiration: \(String(expiresAt.prefix(10)))")
+    }
+}
+
 // MARK: - Full-Screen Modal & Share Management Sheet
 
 private struct WidgetFullScreenSheet: View {
@@ -583,7 +956,7 @@ private struct WidgetFullScreenSheet: View {
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button(action: onShare) {
-                            Image(systemName: "square.and.arrow.up")
+                            Label("Share", systemImage: "square.and.arrow.up")
                         }
                     }
                 }
@@ -592,33 +965,48 @@ private struct WidgetFullScreenSheet: View {
     }
 }
 
-private struct WidgetShareManageSheet: View {
+struct WidgetShareManageSheet: View {
     let title: String
     let sourceKey: String
+    let computer: String?
     let backend: (any Backend)?
-    let onUpdate: () -> Void
+    var hasUpdate: Bool = false
+    var onUpdate: (() -> Void)? = nil
     let onSystemShare: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    @State private var passcodeInput = ""
+    @State private var passcodeSaved = false
 
     var body: some View {
         let store = CardShareStore.shared
-        let share = store.shares[sourceKey]
-        let isBusy = store.busy.contains(sourceKey)
-        let err = store.errors[sourceKey]
+        let share = store.share(for: sourceKey, computer: computer)
+        let isBusy = store.isBusy(sourceKey, computer: computer)
+        let isRefreshing = store.isRefreshing(computer: computer)
+        let err = store.error(for: sourceKey, computer: computer)
 
         NavigationStack {
             List {
                 if let err {
                     Section {
-                        Text(err).foregroundStyle(.red).font(.footnote)
+                        Text(err).foregroundStyle(Theme.Text.destructive).font(.footnote)
                     }
                 }
                 if let share {
-                    Section("Public Web Link") {
-                        Text(share.shareUrl)
-                            .font(.footnote.monospaced())
-                            .textSelection(.enabled)
+                    Section("Public web link") {
+                        VStack(alignment: .leading, spacing: SettingsGrid.stackGapY) {
+                            Text(share.shareUrl)
+                                .font(.footnote.monospaced())
+                                .textSelection(.enabled)
+                            HStack(spacing: 6) {
+                                Text(CardShareFormat.about(share, expiry: true))
+                                if isRefreshing { ProgressView().controlSize(.mini) }
+                            }
+                            .font(.footnote)
+                            .foregroundStyle(Theme.Text.secondary)
+                        }
+                        .padding(.vertical, 2)
+
                         Button {
                             UIPasteboard.general.string = share.shareUrl
                             Haptics.notify(.success)
@@ -639,52 +1027,177 @@ private struct WidgetShareManageSheet: View {
                             }
                         }
                     }
-                    Section("Manage") {
-                        Button(action: onUpdate) {
-                            Label("Update Published Page", systemImage: "arrow.clockwise")
+
+                    Section {
+                        HStack(spacing: SettingsGrid.inlineGapX) {
+                            Image(systemName: share.isPasscodeProtected ? "lock.fill" : "globe")
+                                .foregroundStyle(Theme.Text.secondary)
+                                .font(.subheadline)
+                            Text(share.isPasscodeProtected ? "Protected with a passcode" : "Anyone with the link can view")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.Text.secondary)
+                            Spacer(minLength: 0)
+                            if passcodeSaved {
+                                Text("Saved")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.Status.done)
+                            }
                         }
-                        .disabled(isBusy)
+
+                        SecureField(
+                            share.isPasscodeProtected ? String(localized: "New passcode") : String(localized: "Enter passcode"),
+                            text: $passcodeInput
+                        )
+                        .textContentType(.newPassword)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.done)
+                        .onSubmit { savePasscode(slug: share.slug) }
+                        .onChange(of: passcodeInput) {
+                            if !passcodeInput.isEmpty { passcodeSaved = false }
+                        }
+                        .accessibilityIdentifier("cardShare.passcodeField")
+
+                        Button {
+                            savePasscode(slug: share.slug)
+                        } label: {
+                            HStack {
+                                Label(
+                                    share.isPasscodeProtected ? "Change passcode" : "Set passcode",
+                                    systemImage: "key"
+                                )
+                                Spacer()
+                                if isBusy { ProgressView().controlSize(.small) }
+                            }
+                        }
+                        .disabled(isBusy || passcodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("cardShare.savePasscode")
+
+                        if share.isPasscodeProtected {
+                            Button(role: .destructive) {
+                                removePasscode(slug: share.slug)
+                            } label: {
+                                Label("Remove passcode", systemImage: "lock.open")
+                            }
+                            .disabled(isBusy)
+                            .accessibilityIdentifier("cardShare.removePasscode")
+                        }
+                    } header: {
+                        Text("Passcode protection")
+                    }
+
+                    Section("Manage") {
+                        if let onUpdate {
+                            Button(action: onUpdate) {
+                                HStack {
+                                    Label("Update published page", systemImage: "arrow.clockwise")
+                                    Spacer()
+                                    if hasUpdate {
+                                        Text("Update available")
+                                            .font(.footnote)
+                                            .foregroundStyle(Theme.Text.secondary)
+                                    }
+                                }
+                            }
+                            .disabled(isBusy)
+                        }
 
                         Menu {
                             Button("Never expires") {
                                 guard let b = backend else { return }
-                                Task { await store.updateExpiry(backend: b, sourceKey: sourceKey, slug: share.slug, days: 0) }
+                                Task { await store.updateExpiry(backend: b, computer: computer, sourceKey: sourceKey, slug: share.slug, days: 0) }
                             }
                             Button("7 days") {
                                 guard let b = backend else { return }
-                                Task { await store.updateExpiry(backend: b, sourceKey: sourceKey, slug: share.slug, days: 7) }
+                                Task { await store.updateExpiry(backend: b, computer: computer, sourceKey: sourceKey, slug: share.slug, days: 7) }
                             }
                             Button("30 days") {
                                 guard let b = backend else { return }
-                                Task { await store.updateExpiry(backend: b, sourceKey: sourceKey, slug: share.slug, days: 30) }
+                                Task { await store.updateExpiry(backend: b, computer: computer, sourceKey: sourceKey, slug: share.slug, days: 30) }
                             }
                         } label: {
-                            Label(
-                                share.expiresAt.isEmpty ? "Expiration: Never" : "Expiration: \(String(share.expiresAt.prefix(10)))",
-                                systemImage: "clock"
-                            )
+                            Label(CardShareFormat.expirationMenuTitle(share.expiresAt), systemImage: "clock")
                         }
                         .disabled(isBusy)
 
                         Button(role: .destructive) {
                             guard let b = backend else { return }
                             Task {
-                                await store.unshare(backend: b, sourceKey: sourceKey, slug: share.slug)
-                                if store.shares[sourceKey] == nil { dismiss() }
+                                await store.unshare(backend: b, computer: computer, sourceKey: sourceKey, slug: share.slug)
+                                if store.share(for: sourceKey, computer: computer) == nil { dismiss() }
                             }
                         } label: {
-                            Label("Stop Sharing", systemImage: "trash")
+                            Label("Stop sharing", systemImage: "trash")
+                        }
+                        .disabled(isBusy)
+                    }
+                } else if let onUpdate {
+                    Section {
+                        Button(action: onUpdate) {
+                            Label("Try Again", systemImage: "arrow.clockwise")
                         }
                         .disabled(isBusy)
                     }
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Theme.Surface.grouped)
+            .listRowBackground(Theme.Surface.cell)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .task {
+                if let b = backend {
+                    await store.refresh(backend: b, computer: computer)
+                }
+            }
+        }
+    }
+
+    private func savePasscode(slug: String) {
+        let trimmed = passcodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let b = backend else { return }
+        passcodeSaved = false
+        Task {
+            let ok = await CardShareStore.shared.updatePasscode(
+                backend: b,
+                computer: computer,
+                sourceKey: sourceKey,
+                slug: slug,
+                passcode: trimmed
+            )
+            if ok {
+                passcodeInput = ""
+                passcodeSaved = true
+                Haptics.notify(.success)
+            } else {
+                Haptics.notify(.error)
+            }
+        }
+    }
+
+    private func removePasscode(slug: String) {
+        guard let b = backend else { return }
+        passcodeSaved = false
+        Task {
+            let ok = await CardShareStore.shared.updatePasscode(
+                backend: b,
+                computer: computer,
+                sourceKey: sourceKey,
+                slug: slug,
+                passcode: ""
+            )
+            if ok {
+                passcodeInput = ""
+                passcodeSaved = true
+                Haptics.notify(.success)
+            } else {
+                Haptics.notify(.error)
             }
         }
     }

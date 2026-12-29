@@ -228,7 +228,7 @@ func (a *App) botRoomCall(threadID string, call func(*api.Client) (*api.BotRoom,
 		room, err := call(client)
 		a.update(func() {
 			if err != nil {
-				a.showError(err.Error())
+				a.showError(d6ErrText(err))
 			}
 			a.botRoomPut(threadID, room)
 			a.botsChanged()
@@ -449,7 +449,7 @@ func (a *App) botRoomMembersPopover(c *ui.Context, p *theme.Palette, room *api.B
 				})
 			})
 			ui.Column(c).FillWidth().Padding(5).BorderWidth(1, 0, 0, 0).BorderColor(p.Border.Alpha(.6)).Children(func() {
-				label := T("settings.bots.createBot", "Create Bot") + "…"
+				label := T("settings.bots.createBot", "Create bot") + "…"
 				b := ui.ButtonBase(c.Key("rm-create")).FillWidth().Height(32).Padding(0, 8).Gap(10).Radius(radiusMd).
 					AlignItems(ui.Center).Justify(ui.Start).Label(label)
 				if b.Hovered() {

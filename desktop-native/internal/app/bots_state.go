@@ -59,7 +59,7 @@ type botsState struct {
 	del botDeleteConfirm
 	// newRoom is the sidebar's "New room" popover (bots_newroom.go).
 	newRoom botsNewRoom
-	// roomCreate is a room's "Create Bot…" dialog (bots_room_create.go).
+	// roomCreate is a room's "Create bot…" dialog (bots_room_create.go).
 	roomCreate botRoomCreate
 	order      botsOrder // bots_order.go
 }
@@ -301,7 +301,7 @@ func (a *App) openBotDM(botID string) {
 		tid, err := client.OpenBotDM(a.ctx, botID)
 		a.update(func() {
 			if err != nil {
-				a.showError(i18n.T("bots.errOpenDM", "Couldn't open bot DM: {{error}}", "error", err.Error()))
+				a.showError(i18n.T("bots.errOpenDM", "Couldn't open bot DM: {{error}}", "error", d6ErrText(err)))
 				return
 			}
 			a.fetchThreads()

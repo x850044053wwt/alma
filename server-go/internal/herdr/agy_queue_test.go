@@ -79,6 +79,13 @@ func TestAgyQueuedOn(t *testing.T) {
 		t.Fatal(q, ok)
 	}
 
+	// Subagents, swarm status, and overflow rows under the box are skipped too.
+	subagents := "  ● Swarm(Cards)  9 posts\n  ● Agent(worker: ui)  Running · 1m\n  ↓ 1 more\n" + rule + "\n  Press up"
+	screen := strings.Replace(agyWaiting("", "▸ First", "▸ Second"+key), "  Press up", subagents, 1)
+	if q, ok = AgyQueuedOn(screen, nil); !ok || !reflect.DeepEqual(queueTexts(q), []string{"First", "Second"}) || !q[1].Editable || !reflect.DeepEqual(q[1].SendKeys, []string{"alt+m"}) {
+		t.Fatal("subagents panel:", q, ok)
+	}
+
 	// Nothing waits: a thought above the box is not a message.
 	if q, ok = AgyQueuedOn("▸ Thought for 6s\n"+rule+"\n>\n"+rule+"\n? for shortcuts", nil); len(q) != 0 || !ok {
 		t.Fatal(q, ok)

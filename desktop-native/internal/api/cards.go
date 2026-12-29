@@ -21,7 +21,9 @@ type CardShare struct {
 	ServerURL     string `json:"serverUrl"`
 	Title         string `json:"title"`
 	PublishedHash string `json:"publishedHash"`
+	CurrentHash   string `json:"currentHash,omitempty"`
 	Visibility    string `json:"visibility"`
+	ViewCount     int    `json:"viewCount"`
 	ExpiresAt     string `json:"expiresAt,omitempty"`
 	CreatedAt     string `json:"createdAt"`
 	UpdatedAt     string `json:"updatedAt"`
@@ -37,15 +39,40 @@ type CardShareList struct {
 
 // CardShareReq is POST /api/cards/share or POST /api/cards/preview.
 type CardShareReq struct {
-	SourceKey     string `json:"sourceKey"`
-	CardID        string `json:"cardId,omitempty"`
-	Title         string `json:"title,omitempty"`
-	Description   string `json:"description,omitempty"`
-	HTML          string `json:"html,omitempty"`
-	HerdrPane     string `json:"herdrPane,omitempty"`
-	HerdrPath     string `json:"herdrPath,omitempty"`
-	Dark          bool   `json:"dark,omitempty"`
-	ExpiresInDays int    `json:"expiresInDays,omitempty"`
+	SourceKey     string  `json:"sourceKey"`
+	CardID        string  `json:"cardId,omitempty"`
+	Title         string  `json:"title,omitempty"`
+	Description   string  `json:"description,omitempty"`
+	HTML          string  `json:"html,omitempty"`
+	HerdrPane     string  `json:"herdrPane,omitempty"`
+	HerdrPath     string  `json:"herdrPath,omitempty"`
+	Dark          bool    `json:"dark,omitempty"`
+	ExpiresInDays *int    `json:"expiresInDays,omitempty"`
+	Passcode      *string `json:"passcode,omitempty"`
+}
+
+// CardSharePatchReq is PATCH /api/cards/share. Omitted fields preserve existing
+// values on the server; passcode "" clears passcode protection; expiresInDays 0
+// sets never-expire.
+type CardSharePatchReq struct {
+	SourceKey     string  `json:"sourceKey"`
+	Slug          string  `json:"slug"`
+	ExpiresInDays *int    `json:"expiresInDays,omitempty"`
+	Passcode      *string `json:"passcode,omitempty"`
+}
+
+// CardShareConfig is GET /api/cards/config.
+type CardShareConfig struct {
+	ShareServerURL        string `json:"shareServerUrl"`
+	DefaultShareServerURL string `json:"defaultShareServerUrl"`
+	HasToken              bool   `json:"hasToken"`
+}
+
+// CardShareConfigUpdate is PUT /api/cards/config.
+type CardShareConfigUpdate struct {
+	ShareServerURL *string `json:"shareServerUrl,omitempty"`
+	ShareToken     *string `json:"shareToken,omitempty"`
+	ClearToken     bool    `json:"clearToken,omitempty"`
 }
 
 // CardPreviewResp is POST /api/cards/preview.
@@ -57,8 +84,18 @@ type CardPreviewResp struct {
 
 // ListCardShares fetches all active shared web cards on this server.
 func (c *Client) ListCardShares(ctx context.Context) (*CardShareList, error) {
+	return c.ListCardSharesRefresh(ctx, false)
+}
+
+// ListCardSharesRefresh fetches active shared web cards, optionally refreshing
+// live viewCount, visibility, and expiresAt from the share server (?refresh=1).
+func (c *Client) ListCardSharesRefresh(ctx context.Context, refresh bool) (*CardShareList, error) {
+	path := "/api/cards/shares"
+	if refresh {
+		path += "?refresh=1"
+	}
 	var out CardShareList
-	if err := c.do(ctx, http.MethodGet, "/api/cards/shares", nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -73,18 +110,33 @@ func (c *Client) ShareCard(ctx context.Context, req CardShareReq) (*CardShare, e
 	return &out, nil
 }
 
-// UpdateCardShareExpiry updates the expiration of an existing share.
-func (c *Client) UpdateCardShareExpiry(ctx context.Context, sourceKey, slug string, expiresInDays int) (*CardShare, error) {
+// PatchCardShare updates expiration and/or passcode on an existing share.
+func (c *Client) PatchCardShare(ctx context.Context, req CardSharePatchReq) (*CardShare, error) {
 	var out CardShare
-	body := map[string]any{
-		"sourceKey":     sourceKey,
-		"slug":          slug,
-		"expiresInDays": expiresInDays,
-	}
-	if err := c.do(ctx, http.MethodPatch, "/api/cards/share", body, &out); err != nil {
+	if err := c.do(ctx, http.MethodPatch, "/api/cards/share", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// UpdateCardShareExpiry updates the expiration of an existing share without
+// altering its passcode.
+func (c *Client) UpdateCardShareExpiry(ctx context.Context, sourceKey, slug string, expiresInDays int) (*CardShare, error) {
+	return c.PatchCardShare(ctx, CardSharePatchReq{
+		SourceKey:     sourceKey,
+		Slug:          slug,
+		ExpiresInDays: &expiresInDays,
+	})
+}
+
+// UpdateCardSharePasscode sets or clears (when passcode == "") passcode
+// protection on an existing share without altering its expiration.
+func (c *Client) UpdateCardSharePasscode(ctx context.Context, sourceKey, slug, passcode string) (*CardShare, error) {
+	return c.PatchCardShare(ctx, CardSharePatchReq{
+		SourceKey: sourceKey,
+		Slug:      slug,
+		Passcode:  &passcode,
+	})
 }
 
 // UnshareCard revokes an active share by sourceKey or slug.
@@ -107,6 +159,25 @@ func (c *Client) CreateCardPreview(ctx context.Context, req CardShareReq) (*Card
 	}
 	if out.Path != "" {
 		out.URL = c.Own(out.Path)
+	}
+	return &out, nil
+}
+
+// GetCardShareConfig returns the active share server URL and whether an API
+// token is configured.
+func (c *Client) GetCardShareConfig(ctx context.Context) (*CardShareConfig, error) {
+	var out CardShareConfig
+	if err := c.do(ctx, http.MethodGet, "/api/cards/config", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateCardShareConfig updates the custom share server URL and/or API token.
+func (c *Client) UpdateCardShareConfig(ctx context.Context, req CardShareConfigUpdate) (*CardShareConfig, error) {
+	var out CardShareConfig
+	if err := c.do(ctx, http.MethodPut, "/api/cards/config", req, &out); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }

@@ -810,27 +810,63 @@ func (s *Service) sendWidget(w http.ResponseWriter, r *http.Request, body []byte
 	part.Set("input", input)
 	part.Set("output", output)
 
-	// Prefer splicing into a live Go turn's assistant message when called from
-	// within that turn (matching send-photo / send-document).
+	// Prefer splicing into a live assistant message when the thread is
+	// currently generating (both Node-less Go turns and Node-managed turns).
 	mid, _ := in.Val("messageId").(string)
-	if gen, err := s.generating(ctx, threadID); err == nil && gen && s.NodeLessTurn != nil && s.InjectParts != nil {
-		if storage, goTurn := s.NodeLessTurn(threadID); goTurn && storage != "" && (mid == "" || mid == storage) {
-			var anchor any
-			if tid, ok := in.Val("toolCallId").(string); ok && tid != "" {
-				anchor = tid
+	var anchor any
+	if tid, ok := in.Val("toolCallId").(string); ok && tid != "" {
+		anchor = tid
+	}
+	if gen, err := s.generating(ctx, threadID); err == nil && gen {
+		storage, goTurn := "", false
+		if s.NodeLessTurn != nil && s.InjectParts != nil {
+			storage, goTurn = s.NodeLessTurn(threadID)
+		}
+		if goTurn && storage != "" {
+			if mid == "" || mid == storage {
+				entry := jsonx.NewObject()
+				entry.Set("afterToolCallId", anchor)
+				entry.Set("part", part)
+				if s.InjectParts(threadID, storage, jsonx.Marshal([]any{entry})) {
+					o := jsonx.NewObject()
+					o.Set("ok", true)
+					o.Set("messageId", storage)
+					o.Set("cardId", cardID)
+					o.Set("version", float64(version))
+					o.Set("injected", true)
+					httpx.JSON(w, r, http.StatusOK, o)
+					return nil
+				}
 			}
-			entry := jsonx.NewObject()
-			entry.Set("afterToolCallId", anchor)
-			entry.Set("part", part)
-			if s.InjectParts(threadID, storage, jsonx.Marshal([]any{entry})) {
-				o := jsonx.NewObject()
-				o.Set("ok", true)
-				o.Set("messageId", storage)
-				o.Set("cardId", cardID)
-				o.Set("version", float64(version))
-				o.Set("injected", true)
-				httpx.JSON(w, r, http.StatusOK, o)
-				return nil
+		} else if !goTurn && !(s.LocalGen != nil && s.LocalGen(threadID)) && s.Node != nil {
+			// Node-managed (or Node-bridged) live turn: splice the pre-snapshotted
+			// tool-widgetRenderer part into Node's pendingMessagePartInjections.
+			res, rtErr := s.threadsRT(ctx, "inject-part",
+				"threadId", threadID,
+				"messageId", mid,
+				"toolCallId", anchor,
+				"part", part,
+			)
+			if rtErr == nil && res != nil {
+				if res.Val("injected") == true {
+					targetID, _ := res.Val("messageId").(string)
+					if targetID == "" {
+						targetID = mid
+					}
+					log.Printf("[threads-b97] send-widget thread %s: spliced into Node turn message %s (card %s v%d)", threadID, targetID, cardID, version)
+					o := jsonx.NewObject()
+					o.Set("ok", true)
+					o.Set("messageId", targetID)
+					o.Set("cardId", cardID)
+					o.Set("version", float64(version))
+					o.Set("injected", true)
+					httpx.JSON(w, r, http.StatusOK, o)
+					return nil
+				}
+				if res.Val("mismatch") == true {
+					httpx.Error(w, r, http.StatusConflict, "Thread is currently generating")
+					return nil
+				}
 			}
 		}
 	}
@@ -846,6 +882,10 @@ func (s *Service) sendWidget(w http.ResponseWriter, r *http.Request, body []byte
 	}
 	id, done := s.appendRow(ctx, threadID, []any{part}, nil, "send-widget")
 	if !done {
+		if gen, err := s.generating(ctx, threadID); err == nil && gen {
+			httpx.Error(w, r, http.StatusConflict, "Thread is currently generating")
+			return nil
+		}
 		httpx.Error(w, r, http.StatusInternalServerError, "failed to persist widget card")
 		return nil
 	}

@@ -3941,7 +3941,7 @@ private struct AgentPromptBanner: View {
                                             .contentTransition(.symbolEffect(.replace))
                                     }
                                     if editing == option.number {
-                                        TextField(option.label.hasPrefix("Type something") ? String(localized: "Type something") : option.label, text: $draft)
+                                        TextField(option.hasNoWordsYet ? String(localized: "Type something") : option.label, text: $draft)
                                             .focused($draftFocused)
                                             .submitLabel(prompt.submit == nil ? .send : .done)
                                             .onSubmit { type(draft, at: index, in: prompt) }
@@ -4135,7 +4135,7 @@ private struct AgentPromptBanner: View {
         if seen.isFreeText(index) {
             withAnimation(Motion.snappy) {
                 // What was written before the keyboard went comes back.
-                if draftFor != option.number { draft = option.label.hasPrefix("Type something") ? "" : option.label }
+                if draftFor != option.number { draft = option.hasNoWordsYet ? "" : option.label }
                 draftFor = option.number
                 editing = option.number
             }
@@ -4343,8 +4343,22 @@ private struct AgentPromptBanner: View {
         withAnimation(Motion.snappy) { editing = nil }
     }
 
+    /// Opens agy's write-in field and waits for it: words typed at the
+    /// closed row are dropped, and a digit in them picks another row.
+    private func openWriteIn(_ i: Int, in now: PendingPrompt) async -> Bool {
+        let option = now.options[i]
+        if option.writeInIsOpen { return true }
+        do { try await press(option.number, row: now.row(ofOption: i), in: now) } catch { return false }
+        for _ in 0 ..< 12 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if let text = try? await read(), ANSIText.strip(text).contains(PendingPrompt.writeInOpen) { return true }
+        }
+        return false
+    }
+
     /// The user's own words on the "Type something" row: Claude Code ticks
     /// the row as text lands on it, and a single choice goes with Enter.
+    /// agy's row opens a field first, and Enter sends it in every question.
     private func type(_ text: String, at index: Int, in seen: PendingPrompt) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         withAnimation(Motion.snappy) { editing = nil }
@@ -4353,8 +4367,27 @@ private struct AgentPromptBanner: View {
         Task {
             guard let now = await confirm(seen) else { return }
             let i = Self.index(index, of: seen, in: now)
-            let old = now.options[i].label
-            let erase = old.hasPrefix("Type something") ? 0 : old.count
+            let option = now.options[i]
+            if option.isWriteIn {
+                guard await openWriteIn(i, in: now) else {
+                    withAnimation(Motion.snappy) {
+                        failure = String(localized: "The write-in field didn't open")
+                        // Another tap on the row brings the words back.
+                        draft = words
+                        draftFor = seen.options[index].number
+                    }
+                    Haptics.notify(.error)
+                    await reread()
+                    return
+                }
+                try? await agents.sendText(pane, words)
+                withAnimation(Motion.bouncy) { chosen = option.number }
+                try? await agents.sendKeys(pane, ["enter"])
+                try? await Task.sleep(for: .milliseconds(300))
+                await reread()
+                return
+            }
+            let erase = option.hasNoWordsYet ? 0 : option.label.count
             if let steps = now.steps(to: now.row(ofOption: i)) {
                 try? await agents.sendKeys(pane, Self.move(steps) + Array(repeating: "backspace", count: erase))
             } else if now.fromCall {

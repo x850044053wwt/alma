@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -235,7 +236,7 @@ func (a *App) sbBotsUnderCard() bool {
 		return false
 	}
 	switch a.sidebarMode {
-	case "project", "gtd":
+	case "project", "gtd", "smart":
 		return !a.selectMode
 	}
 	return a.threadsReady
@@ -297,7 +298,7 @@ func (a *App) sbBotsGroups(c *ui.Context, p *theme.Palette) {
 						a.openBotDM(bot.ID)
 					}
 					a.botChatsMenu(m, &bot) // bots_new_chat.go
-					if m.Item(T("settings.bots.editBotMenu", "Edit Bot…")).Chosen() {
+					if m.Item(T("settings.bots.editBotMenu", "Edit bot…")).Chosen() {
 						a.botsOpenEditor(bot.ID)
 					}
 					if m.Item(T("bots.sidebar.newRoomWith", "New room with @{{slug}}", "slug", bot.Slug)).Chosen() {
@@ -309,7 +310,7 @@ func (a *App) sbBotsGroups(c *ui.Context, p *theme.Palette) {
 					a.botsOrderMenu(m)
 					if !bot.IsDefault {
 						m.Separator()
-						if m.Item(T("settings.bots.deleteBotMenu", "Delete Bot…")).Chosen() {
+						if m.Item(T("settings.bots.deleteBotMenu", "Delete bot…")).Chosen() {
 							a.bots.del.ask(bot)
 						}
 					}
@@ -341,7 +342,9 @@ func (a *App) sbBotsGroups(c *ui.Context, p *theme.Palette) {
 					ui.Icon(c, luHash).Size(13, 13).TextColor(p.MutedForeground.Alpha(0.75))
 				})
 				sbBotsRowText(c, p, room.Title, active)
-				ui.Text(c, fmt.Sprintf("%d", len(room.Members))).FontSize(mgTextSub).LineHeight(1.4).TextColor(p.MutedForeground).Shrink(0)
+				if n := len(room.Members); n > 0 {
+					ui.Text(c, strconv.Itoa(n)).FontSize(mgTextSub).LineHeight(1.4).TextColor(p.MutedForeground).Shrink(0)
+				}
 			})
 		}
 	})
@@ -494,7 +497,7 @@ func (a *App) botsSidebarDeleteDialog(c *ui.Context, p *theme.Palette) {
 			err := client.DeleteBot(a.ctx, id)
 			a.update(func() {
 				if err != nil {
-					a.showError(err.Error())
+					a.showError(d6ErrText(err))
 					return
 				}
 				a.botDrop(id)

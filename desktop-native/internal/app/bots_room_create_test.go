@@ -117,7 +117,7 @@ func (r *roomCreateRig) until(t *testing.T, what string, ok func() bool) {
 
 // create presses the dialog's own button: its heading says the same words.
 func (r *roomCreateRig) create() {
-	at := r.tt.FindAll("Create Bot")
+	at := r.tt.FindAll("Create bot")
 	b := at[len(at)-1]
 	r.tt.ClickAt(b.X+b.W/2, b.Y+b.H/2)
 }
@@ -138,7 +138,7 @@ func (r *roomCreateRig) sent(prefix string) (out []string) {
 func TestRoomCreatesABotThatJoins(t *testing.T) {
 	r := newRoomCreateRig(t, false)
 	r.frames(3)
-	for _, s := range []string{"Create Bot…", "Alma · Sonnet", "Alma · Mini"} {
+	for _, s := range []string{"Create bot…", "Alma · Sonnet", "Alma · Mini"} {
 		if r.tt.HasText(s) {
 			t.Fatalf("the row at rest says %q: %q", s, r.tt.Texts())
 		}
@@ -150,7 +150,7 @@ func TestRoomCreatesABotThatJoins(t *testing.T) {
 		t.Fatalf("the members don't say what they run on: %q", r.tt.Texts())
 	}
 	artThumbShot(t, r.tt, "room-members-light")
-	r.tt.Click("Create Bot…")
+	r.tt.Click("Create bot…")
 	r.frames(12)
 	artThumbShot(t, r.tt, "room-create-light")
 	r.tt.Type("Noa")
@@ -177,7 +177,7 @@ func TestRoomCreateRefused(t *testing.T) {
 	r.a.bots.roomMemberAddOpen = "rm1"
 	r.frames(3)
 	artThumbShot(t, r.tt, "room-members-dark")
-	r.tt.Click("Create Bot…")
+	r.tt.Click("Create bot…")
 	r.frames(12)
 	r.tt.Type("Noa")
 	r.frames(2)
@@ -191,7 +191,7 @@ func TestRoomCreateRefused(t *testing.T) {
 	r.mu.Lock()
 	r.fail = "POST /api/rooms/rm1/members"
 	r.mu.Unlock()
-	r.tt.Click("+ Designer")
+	r.tt.Click("Designer")
 	r.until(t, "the dialog closes", func() bool { return !r.a.bots.roomCreate.open })
 	if s := r.sent("POST /api/bots/from-template"); len(s) != 1 || !strings.Contains(s[0], `"designer"`) {
 		t.Fatalf("created %q", s)

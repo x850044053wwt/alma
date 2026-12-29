@@ -54,39 +54,32 @@ var rcAboutPoll = 1500 * time.Millisecond
 
 func (a *App) rcAbout(c *ui.Context, p *theme.Palette) {
 	st := pageState[rcAboutPage](&a.sw, "rc-about")
-	T := i18n.T
 	if st.upd == nil && !st.loading && (st.asked.IsZero() || time.Since(st.asked) > 10*time.Second) {
 		a.rcAboutLoad(st)
 	}
 	u := st.upd
 	sgStack(c.Key("rc-about-page"), func() {
-		aboutCard(c.Key("rc-about"), p, func() {
-			aboutHeader(c, p, nil, T("settings.about.title", "About"), func() {})
-			aboutSection(c, func() {
-				ui.Column(c).Gap(sgStackY).Children(func() {
-					ui.Column(c).Children(func() {
-						aboutMuted(c, p, T("settings.about.version", "Current version"))
-						v := "…"
-						if u != nil && u.Version != "" {
-							v = u.Version
-						}
-						ui.Text(c, v).FontSize(16.25).FontWeight(600).LineHeight(22.75 / 16.25).TextColor(p.Foreground)
-					})
-					ui.Column(c).Children(func() {
-						aboutMuted(c, p, T("settings.about.statusLabel", "Update status"))
-						aboutValue(c, p, rcAboutStatus(st))
-						if u != nil && u.Status.Status == "downloading" {
-							aboutProgress(c, p, &aboutUpdate{status: "downloading", transferred: u.Status.Transferred, total: u.Status.Total, bps: u.Status.BPS})
-						}
-					})
-					if st.msg != "" {
-						ui.Text(c, st.msg).FontSize(textSm).LineHeight(lhSm).TextColor(p.MutedForeground)
+		sGroup(c.Key("rc-about"), p, "", func() {
+			v := "…"
+			if u != nil && u.Version != "" {
+				v = u.Version
+			}
+			aboutVersionRow(c, p, v, nil)
+			spec := sRowSpec{title: rcAboutStatus(st), desc: st.msg}
+			if u != nil {
+				if spec.desc == "" {
+					spec.desc = u.Status.Detail
+				}
+				if u.Supported {
+					spec.control = func() { a.rcAboutButtons(c, p, st) }
+				}
+				if u.Status.Status == "downloading" {
+					spec.below = func() {
+						aboutProgress(c, p, &aboutUpdate{status: "downloading", transferred: u.Status.Transferred, total: u.Status.Total, bps: u.Status.BPS})
 					}
-				})
-			})
-			ui.Row(c).Padding(0, sgCardPadX).Gap(sgInlineX).AlignItems(ui.Center).Justify(ui.End).Children(func() {
-				a.rcAboutButtons(c, p, st)
-			})
+				}
+			}
+			sRowOf(c.Key("update"), p, spec)
 		})
 	})
 	aboutRestartConfirm(c, p, "rc-about-restart", &st.restart, &st.restartP, func() { a.rcAboutInstall(st) })
@@ -116,37 +109,29 @@ func rcAboutStatus(st *rcAboutPage) string {
 
 func (a *App) rcAboutButtons(c *ui.Context, p *theme.Palette, st *rcAboutPage) {
 	T := i18n.T
-	u := st.upd
-	if u == nil || !u.Supported {
-		return
+	status := st.upd.Status.Status
+	label := T("settings.about.checkNow", "Check now")
+	if st.busy == "check" {
+		label = T("settings.about.checking", "Checking…")
 	}
-	status := u.Status.Status
+	if sButton(c.Key("check"), p, btnOutline, label, st.busy != "" || status == "downloading").Clicked() {
+		a.rcAboutCheck(st)
+	}
 	switch {
 	case status == "update-available" && st.busy == "":
-		if sButtonIcon(c.Key("download"), p, btnPrimary, siAbDownload, false, T("updater.downloadNow", "Download Now"), false).Clicked() {
+		if sButtonIcon(c.Key("download"), p, btnPrimary, siAbDownload, false, T("updater.downloadNow", "Download now"), false).Clicked() {
 			a.rcAboutDownload(st)
 		}
 	case status == "downloading" || st.busy == "download":
-		sButtonIcon(c.Key("downloading"), p, btnPrimary, siAbLoader2, true, T("updater.downloading", "Downloading..."), true)
+		sButtonIcon(c.Key("downloading"), p, btnPrimary, siAbLoader2, true, T("updater.downloading", "Downloading…"), true)
 	case status == "update-downloaded":
-		label, icon := T("updater.restartNow", "Restart Now"), (*ui.SVG)(nil)
+		label, icon := T("updater.restartNow", "Restart now"), (*ui.SVG)(nil)
 		if st.busy == "install" {
 			label, icon = T("updater.restarting", "Restarting…"), siAbLoader2
 		}
 		if sButtonIcon(c.Key("restart"), p, btnPrimary, icon, st.busy == "install", label, st.busy != "").Clicked() {
 			st.restart = true
 		}
-	}
-	v := btnPrimary
-	if status == "update-available" || status == "update-downloaded" {
-		v = btnOutline
-	}
-	label := T("settings.about.checkUpdates", "Check for updates")
-	if st.busy == "check" {
-		label = T("settings.about.checking", "Checking…")
-	}
-	if sButton(c.Key("check"), p, v, label, st.busy != "" || status == "downloading").Clicked() {
-		a.rcAboutCheck(st)
 	}
 }
 
