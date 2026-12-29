@@ -925,6 +925,13 @@ func (a *App) hdsNewTabMenu(c *ui.Context, p *theme.Palette, anchor ui.Element, 
 	})
 }
 
+// Chat-capable agents normally wait for the first message before starting.
+// When the main Herdr view preference is Terminal, start them immediately so
+// every new conversation opens in the agent's TUI instead of Alma's composer.
+func hdsNewTabStartsLazy(agent herdr.AgentKind) bool {
+	return herdr.AgentHasChat(string(agent)) && hdcViewModeGet() != "terminal"
+}
+
 // hdsNewTab starts an agent in a new tab of ws, in ws's configured folder
 // (falling back to its first tab's pane cwd if absent), and opens it.
 func (a *App) hdsNewTab(sel hdsSel, ws herdr.Workspace, agent herdr.AgentKind) {
@@ -954,11 +961,13 @@ func (a *App) hdsNewTabWithGroup(sel hdsSel, ws herdr.Workspace, agent herdr.Age
 	if wt := hdsWorktreeOn(ws); wt || herdr.AgentHasChat(string(agent)) {
 		// Chat-capable agents open a ready-to-type chat page right away,
 		// where the model and thinking level to start on are picked
-		// (hds_launch.go), and defer opening the tab (and making the
-		// worktree) until the first message is sent; bare terminals have no
-		// composer, so they create the worktree immediately.
+		// (hds_launch.go), and normally defer opening the tab (and making the
+		// worktree) until the first message is sent. When Terminal is the
+		// saved main-pane view, start the agent immediately so its TUI is the
+		// first view. Bare terminals have no composer, so they create the
+		// worktree immediately.
 		s.starting = false
-		lazy := herdr.AgentHasChat(string(agent))
+		lazy := hdsNewTabStartsLazy(agent)
 		cr := &hdsCreating{id: hdsCreatingID(), host: host, store: st, ws: ws, agent: agent, group: groupCopy, cwd: cwd, worktree: wt, lazy: lazy}
 		if lazy {
 			cr.draft = &hdcDraft{caret: -1, hov: -1, focus: true}
